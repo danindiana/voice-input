@@ -1,7 +1,7 @@
 # voice-input STATUS
 
-**Last updated:** 2026-05-01
-**State:** ✅ Stable — all Rust, no Python, wizard added, docs current
+**Last updated:** 2026-12-17
+**State:** ✅ Stable — modular Rust workspace, adversarial audit hardened, 75 automated tests passing
 
 ---
 
@@ -60,6 +60,17 @@ No Python. No subprocesses. One `cargo build --release`.
 ---
 
 ## Session Log
+
+### 2026-12-17 — Adversarial audit, monolith modularization & hardening
+
+- **Monolith decomposition:** Split `whisper_infer.rs` → `whisper_infer/{mod,model,gpu,resample}.rs`, `voice_input.rs` → `voice_input/{main,record,output,ambient}.rs`, `voice_wizard.rs` → `voice_wizard/{main,state,checks,command,actions,ui/{mod,intro,config}}.rs`, `voice-ambient/src/main.rs` → `ambient/{app,db,ui,worker}.rs`, and `diagrams/gen_diagrams.py` (795 lines) → `palette.py` + `specs/*.py` + thin CLI.
+- **Shared library modules:** Added `audio`, `clipboard`, `process`, `terminal` (RAII `TerminalGuard` + `SIGINT`/`SIGTERM`/`SIGHUP` handler), `text`, and `theme` modules in `voice_ambient`.
+- **Adversarial bug & security fixes:**
+  - Fixed resampler short-buffer / tail truncation and extreme-rate OOM; fixed single-pass GPU VRAM probing + `CUDA_VISIBLE_DEVICES` mapping; propagated inference errors instead of masking as silence; reused `WhisperState` across ambient chunks.
+  - Fixed `voice-ambient` TUI stderr corruption during model load/inference, silent DB/transcript errors, TOCTOU file/DB permissions (`0o600` + `O_NOFOLLOW` + `O_EXCL`), and early-quit orphan threads/files.
+  - Fixed `voice-input` `/dev/tty` listener stealing `enigo` keystrokes after 65 s timeout (replaced with cancellable `poll(2)` + `join`), added persistent X11/Wayland clipboard handoff with non-blocking stdin writer, and added stereo→mono downmix fallback.
+  - Fixed `ambient_infer.py` arbitrary file deletion on stdin, `ambient.py`/`ambient_infer.py` signal-handler deadlocks & PEP 475 hangs, single-pass `transcribe.py --fancy`, `voice-input.sh` signal traps & `--no-fancy` mode, and `.motd` / `95-voice-input-status` escape/option/regex injection.
+- **Verification:** 66 Rust unit & integration tests + 9 Python/shell pytest tests passing; 0 `clippy`, `ruff`, or `shellcheck` warnings; release binaries rebuilt.
 
 ### 2026-05-01 — wizard, motd, docs, rename
 

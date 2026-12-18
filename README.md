@@ -254,17 +254,31 @@ voice-input/
 ├── voice-ambient/                 ← Rust workspace
 │   ├── Cargo.toml
 │   ├── .cargo/config.toml         ← CUDA 13.0 build config
+│   ├── tests/
+│   │   └── cli_integration.rs     ← end-to-end binary CLI validation tests
 │   └── src/
-│       ├── lib.rs                 ← exports whisper_infer module
-│       ├── whisper_infer.rs       ← whisper.cpp wrapper (load, resample, VAD, infer)
-│       ├── main.rs                ← voice-ambient TUI binary
+│       ├── lib.rs                 ← shared library facade
+│       ├── audio.rs               ← PipeWire capture config, downmix, RMS/VAD, beep, quiet_stderr
+│       ├── clipboard.rs           ← persistent wl-copy/xclip/xsel + arboard fallback
+│       ├── process.rs             ← process-group timeout runner & PATH binary resolution
+│       ├── terminal.rs            ← RAII TerminalGuard + POSIX signal shutdown handler
+│       ├── text.rs                ← UTF-8 truncation, ANSI/Bidi sanitizer, shell quoting, DB validation
+│       ├── theme.rs               ← 5 color themes + atomic persistence
+│       ├── whisper_infer/         ← modular Whisper inference engine
+│       │   ├── mod.rs             ← context/state loading & transcription (normal + quiet TUI mode)
+│       │   ├── model.rs           ← model allowlist, VRAM estimation, fallback chain
+│       │   ├── gpu.rs             ← CUDA_VISIBLE_DEVICES-aware GPU probing
+│       │   └── resample.rs        ← chunked sinc resampler (arbitrary rate → 16 kHz)
+│       ├── main.rs                ← voice-ambient TUI entrypoint
+│       ├── ambient/               ← ambient TUI modules (app, db, ui, worker)
 │       └── bin/
-│           ├── voice_input.rs     ← voice-input CLI binary
-│           ├── voice_wizard.rs    ← voice-wizard setup wizard
-│           └── audio_test.rs      ← cpal device validation tool
+│           ├── audio_test.rs      ← cpal device validation tool
+│           ├── voice_input/       ← voice-input CLI (main, record, output, ambient)
+│           └── voice_wizard/      ← voice-wizard setup TUI (main, state, checks, command, actions, ui/)
+├── tests/                         ← Python & shell regression tests (pytest)
 ├── sessions/                      ← timestamped session docs
-├── diagrams/                      ← architecture diagrams
-└── motd/                          ← legacy system motd fragment (superseded by .motd)
+├── diagrams/                      ← architecture diagrams (palette.py + specs/ + gen_diagrams.py)
+└── motd/                          ← system motd fragment
 ```
 
 ---

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# voice-input.sh — push-to-talk for terminal / Claude Code
+# voice-input.sh — legacy Bash/Python push-to-talk wrapper (superseded by Rust voice-input)
 #
 # Usage:
 #   ./voice-input.sh                    # record, show animated transcript, exit clean (default)
@@ -22,140 +22,103 @@ set -euo pipefail
 # libcublas.so.12 lives with Ollama's bundled CUDA libs
 export LD_LIBRARY_PATH="/usr/lib/ollama${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-VENV="/home/jeb/programs/python_programs/venv"
+VENV="${VOICE_VENV:-/home/jeb/programs/python_programs/venv}"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TRANSCRIBE="$SCRIPT_DIR/transcribe.py"
-MIC_SOURCE="alsa_input.usb-UC03_UC03-00.mono-fallback"
-AUDIO_SINK="alsa_output.usb-UC03_UC03-00.analog-stereo"
+MIC_SOURCE="${VOICE_MIC_SOURCE:-alsa_input.usb-UC03_UC03-00.mono-fallback}"
+AUDIO_SINK="${VOICE_AUDIO_SINK:-alsa_output.usb-UC03_UC03-00.analog-stereo}"
 MAX_SECONDS=65
 DB_PATH=""
 TMPRAW=""
 TMPWAV=""
+TMPOUT=""
+PAREC_PID=""
 
-for arg in "$@"; do
-    if [[ "$arg" == "--help" || "$arg" == "-h" ]]; then
-        cat <<'EOF'
-voice-input — push-to-talk speech-to-text
+usage() {
+    cat <<'EOF'
+voice-input — push-to-talk speech-to-text (legacy bash wrapper)
 
 USAGE
-  voice-input [OPTIONS]
+  voice-input.sh [OPTIONS]
 
 OUTPUT MODES (mutually exclusive; default: clean exit)
-  (none)        Show animated transcript on the terminal, then exit cleanly.
-                Nothing is typed, copied, or written anywhere.
-  --clip        Copy transcribed text to the clipboard (X11 primary selection).
-                Paste with Ctrl+Shift+V (terminal) or Ctrl+V (GUI apps).
+  (none)        Show animated (or plain with --no-fancy) transcript, then exit.
+  --clip        Copy transcribed text to the clipboard (xclip).
   --print       Print two lines to stdout (after any animation):
                   Line 1: each word with its superscript timestamp  (hello¹·²ˢ world²·⁴ˢ)
                   Line 2: plain text only                           (hello world)
-                Useful for scripting, logging, or piping.
   --type        Type transcribed text into the active window via xdotool.
-                Switch to the target window before pressing Enter to stop.
-                Use with care — types into whatever has focus.
-  --submit      Used with --type. Sends the Return key after typing (xdotool key Return).
-                Has no effect without --type.
-  --ambient     Continuous push-to-listen mode. Leaves the microphone open and
-                transcribes indefinitely. Renders a full-screen Ratatui TUI with:
-                  • Scrolling waveform sparkline (audio waterfall)
-                  • Colour-coded level gauge (green / yellow / red)
-                  • Live transcript — new utterances appear at bottom, older
-                    lines fade from cyan → white → gray → dark-gray over time
-                  • Stats bar (words, utterances, elapsed, DB/save paths)
-                Each session auto-saves a plain-text transcript to
-                ~/.local/share/voice-input/transcripts/YYYY-MM-DD_HH-MM-SS.txt
-                Press q, Esc, or Ctrl-C to stop.
-                Requires: voice-ambient binary (see Build section in README).
-  --db <path>   Used with --ambient. Write every utterance to a SQLite database
-                at <path>. Creates the file if it does not exist.
-                Schema: sessions(id, started_at, ended_at)
-                        utterances(id, session_id, recorded_at, text, word_count)
-  --no-save     Used with --ambient. Disable the default plain-text transcript
-                auto-save. By default, each session writes to
-                ~/.local/share/voice-input/transcripts/YYYY-MM-DD_HH-MM-SS.txt
-  --model <m>   Override the whisper model. Default: large-v3.
-                Examples: large-v3, large-v2, medium, small
-                Works with all modes (push-to-talk and ambient).
+  --submit      Used with --type. Sends the Return key after typing.
+  --ambient     Continuous push-to-listen mode (execs Rust voice-ambient TUI).
+  --db <path>   Used with --ambient. Write utterances to a SQLite database.
+  --no-save     Used with --ambient. Disable plain-text transcript auto-save.
+  --model <m>   Override the whisper model (default: large-v3).
 
 DISPLAY OPTIONS
-  --fancy       Animate each word as it is transcribed: scrambled characters
-                resolve to the final word, colored by confidence.
-                  bright white  ≥92% confidence
-                  normal        ≥75%
-                  yellow        ≥50%
-                  red           <50%
-                Superscript timestamps show when each word was spoken.
-                This is the default when --print is active.
-  --no-fancy    Skip animation; print plain text only. Faster for scripting.
+  --fancy       Animate each word as it is transcribed (default).
+  --no-fancy    Skip animation; faster for scripting.
 
 OTHER
   --help, -h    Show this help and exit.
-
-RECORDING
-  Press Enter to stop recording early.
-  Auto-stops after 65 seconds.
-  Low beep  = recording started.
-  High beep = recording stopped, transcription in progress.
-
-TRANSCRIPTION
-  Uses faster-whisper locally — no cloud API.
-  Default model: large-v3. Override with --model:
-    voice-input --model medium --ambient    # lighter/faster
-    voice-input --model medium --print
-  Or via env var: VOICE_WHISPER_MODEL=medium voice-input --ambient
-  Tries GPU (CUDA float16) first; falls back to CPU (int8) if GPU is
-  unavailable or occupied by another process.
-
-EXAMPLES
-  voice-input                              # speak, see animated transcript, exit clean
-  voice-input --clip                       # speak, copy to clipboard, paste anywhere
-  voice-input --type                       # speak, type into active window (xdotool)
-  voice-input --print                      # speak, animate, then print timed + plain lines
-  voice-input --print --no-fancy           # speak, print timed + plain lines (no animation)
-  voice-input --print | tail -1            # extract plain-text line only
-  voice-input --print | head -1            # extract timed line only
-  voice-input --ambient                    # continuous TUI transcription + auto-save txt
-  voice-input --ambient --no-save          # continuous TUI transcription, no file saved
-  voice-input --ambient --db ~/notes.db   # continuous TUI transcription + SQLite log
-  voice-input --ambient --model large-v3  # continuous TUI with large-v3 model
-  voice-input --type --submit              # speak, type into active window, then press Enter
-  voice-input --model large-v3 --print    # push-to-talk with large-v3 model
-
-HARDWARE (this machine)
-  Mic source : alsa_input.usb-UC03_UC03-00.mono-fallback
-  Audio sink : alsa_output.usb-UC03_UC03-00.analog-stereo
-  Sample rate: 32000 Hz mono (UC03 native — do not change)
 EOF
-        exit 0
-    fi
-done
+}
+
+die() {
+    echo "[voice-input] Error: $*" >&2
+    exit 1
+}
 
 MODE="default"  # default | print | clip | type | ambient
-FANCY="--fancy"
+FANCY=true
 SUBMIT=false
 NO_SAVE=false
 MODEL=""
-_ndb=false
-_mdl=false
-for arg in "$@"; do
-    if [[ "$_ndb" == true ]]; then DB_PATH="$arg"; _ndb=false; continue; fi
-    if [[ "$_mdl" == true ]]; then MODEL="$arg";   _mdl=false; continue; fi
-    case "$arg" in
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
         --clip)     MODE="clip"    ;;
         --print)    MODE="print"   ;;
         --type)     MODE="type"    ;;
         --ambient)  MODE="ambient" ;;
         --submit)   SUBMIT=true    ;;
         --no-save)  NO_SAVE=true   ;;
-        --no-fancy) FANCY=""       ;;
-        --db)       _ndb=true      ;;
-        --db=*)     DB_PATH="${arg#--db=}" ;;
-        --model)    _mdl=true      ;;
-        --model=*)  MODEL="${arg#--model=}" ;;
+        --fancy)    FANCY=true     ;;
+        --no-fancy) FANCY=false    ;;
+        --db)
+            [[ $# -ge 2 && -n "$2" ]] || die "--db requires a non-empty path argument"
+            DB_PATH="$2"
+            shift
+            ;;
+        --db=*)
+            DB_PATH="${1#--db=}"
+            [[ -n "$DB_PATH" ]] || die "--db requires a non-empty path"
+            ;;
+        --model)
+            [[ $# -ge 2 && -n "$2" ]] || die "--model requires a non-empty model name"
+            MODEL="$2"
+            shift
+            ;;
+        --model=*)
+            MODEL="${1#--model=}"
+            [[ -n "$MODEL" ]] || die "--model requires a non-empty model name"
+            ;;
+        *)
+            die "unknown option: $1 (try --help)"
+            ;;
     esac
+    shift
 done
 
-# Apply model selection — inherited by all subprocesses (ambient.py, transcribe.py)
-[[ -n "$MODEL" ]] && export VOICE_WHISPER_MODEL="$MODEL"
+if [[ -n "$MODEL" ]]; then
+    if [[ ! "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "$MODEL" == *".."* ]]; then
+        die "invalid model name: $MODEL"
+    fi
+    export VOICE_WHISPER_MODEL="$MODEL"
+fi
 
 # Ambient mode: hand off entirely to the Rust TUI binary (no push-to-talk recording)
 if [[ "$MODE" == "ambient" ]]; then
@@ -165,86 +128,124 @@ if [[ "$MODE" == "ambient" ]]; then
         echo "  cd $SCRIPT_DIR/voice-ambient && cargo build --release" >&2
         exit 1
     fi
-    ARGS=(--script "$SCRIPT_DIR/ambient.py" --python "$VENV/bin/python3")
-    [[ -n "$DB_PATH" ]] && ARGS+=(--db "$DB_PATH")
-    [[ "${NO_SAVE:-false}" == true ]] && ARGS+=(--no-save)
+    ARGS=()
+    if [[ -n "$MODEL" ]]; then
+        ARGS+=("--model=$MODEL")
+    fi
+    if [[ -n "$DB_PATH" ]]; then
+        ARGS+=("--db=$DB_PATH")
+    fi
+    if [[ "$NO_SAVE" == true ]]; then
+        ARGS+=(--no-save)
+    fi
     exec "$BINARY" "${ARGS[@]}"
 fi
 
-# Push-to-talk modes: create temp files and register cleanup
+# Idempotent cleanup on EXIT; INT/TERM exit immediately with proper signal codes
+# instead of deleting temp files and resuming execution.
+cleanup() {
+    if [[ -n "$PAREC_PID" ]]; then
+        kill "$PAREC_PID" 2>/dev/null || true
+        wait "$PAREC_PID" 2>/dev/null || true
+        PAREC_PID=""
+    fi
+    if [[ -n "$TMPRAW" || -n "$TMPWAV" || -n "$TMPOUT" ]]; then
+        rm -f -- "$TMPRAW" "$TMPWAV" "$TMPOUT"
+        TMPRAW=""
+        TMPWAV=""
+        TMPOUT=""
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+umask 077
 TMPRAW=$(mktemp /tmp/voice-XXXXXX.raw)
 TMPWAV=$(mktemp /tmp/voice-XXXXXX.wav)
-cleanup() { rm -f "$TMPRAW" "$TMPWAV"; }
-trap cleanup EXIT
+TMPOUT=$(mktemp /tmp/voice-XXXXXX.txt)
 
 # Play a tone through the headset: beep <freq> <duration_sec>
 beep() {
     local freq="${1:-440}" dur="${2:-0.12}"
-    sox -n -t wav - synth "$dur" sine "$freq" 2>/dev/null \
-        | paplay --device="$AUDIO_SINK" 2>/dev/null &
+    if command -v sox >/dev/null 2>&1 && command -v paplay >/dev/null 2>&1; then
+        sox -n -t wav - synth "$dur" sine "$freq" 2>/dev/null \
+            | paplay --device="$AUDIO_SINK" 2>/dev/null &
+    fi
 }
 
 # --- Record ---
 echo "[voice-input] Recording (max ${MAX_SECONDS}s)... press Enter to stop early." >&2
 beep 480 0.15   # low tone = start
 
-# Write raw PCM to file — avoids WAV header race when killed
+# Write raw PCM to file — avoids WAV header race when stopped.
 parec --device="$MIC_SOURCE" --format=s16le --rate=32000 --channels=1 \
       --raw > "$TMPRAW" &
 PAREC_PID=$!
-MAIN_PID=$$
 
-# Timer: after MAX_SECONDS, kill parec and wake main script via USR1
-( sleep "$MAX_SECONDS"
-  kill "$PAREC_PID" 2>/dev/null
-  kill -USR1 "$MAIN_PID" 2>/dev/null
-) &
-TIMER_PID=$!
+# Verify parec did not immediately fail (e.g., missing PipeWire source).
+sleep 0.05
+if ! kill -0 "$PAREC_PID" 2>/dev/null; then
+    wait "$PAREC_PID" 2>/dev/null || true
+    PAREC_PID=""
+    die "parec failed to start recording from '$MIC_SOURCE'"
+fi
 
-# USR1 interrupts read so the timeout path also unblocks
-trap 'true' USR1
+# Block until Enter or MAX_SECONDS timeout (native bash timeout — no orphan sleep subshell).
+if [[ -r /dev/tty ]]; then
+    read -t "$MAX_SECONDS" -r _ < /dev/tty || true
+else
+    sleep "$MAX_SECONDS"
+fi
 
-# Block until Enter (or USR1 from timer)
-read -r _ < /dev/tty || true
-
-# Either path: clean up both timer and parec
-trap - USR1
-kill "$TIMER_PID" 2>/dev/null || true
 kill "$PAREC_PID" 2>/dev/null || true
 wait "$PAREC_PID" 2>/dev/null || true
+PAREC_PID=""
 
 beep 880 0.15   # high tone = stopped
+
+if [[ ! -s "$TMPRAW" ]]; then
+    echo "[voice-input] No audio captured." >&2
+    exit 0
+fi
 
 # Convert raw PCM → WAV now that recording is cleanly done
 sox -t raw -r 32000 -e signed -b 16 -c 1 "$TMPRAW" "$TMPWAV"
 
 echo "[voice-input] Transcribing..." >&2
 
-# --- Transcribe ---
-# default: fancy animation → exit clean (nothing captured or dispatched)
-# print:   fancy animation (if on) → dual output: timed line + plain line → exit
-# clip/type: fancy animation (if on) → plain capture → dispatch
-
-if [[ -n "$FANCY" ]]; then
-    "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --fancy 2>/dev/null
-    if [[ "$MODE" == "default" ]]; then
-        exit 0
-    fi
-    if [[ "$MODE" == "print" ]]; then
-        "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --dual 2>/dev/null
-        exit 0
-    fi
-    # clip/type need plain text
-    TEXT=$("$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" 2>/dev/null)
+# --- Transcribe (single Whisper pass even with --fancy + --print/--clip/--type) ---
+TEXT=""
+if [[ "$FANCY" == true ]]; then
+    case "$MODE" in
+        default)
+            "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --fancy
+            exit 0
+            ;;
+        print)
+            "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --fancy --write-dual "$TMPOUT"
+            cat -- "$TMPOUT"
+            exit 0
+            ;;
+        clip|type)
+            "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --fancy --write-plain "$TMPOUT"
+            TEXT="$(cat -- "$TMPOUT")"
+            ;;
+    esac
 else
-    if [[ "$MODE" == "default" ]]; then
-        exit 0
-    fi
-    if [[ "$MODE" == "print" ]]; then
-        "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --dual 2>/dev/null
-        exit 0
-    fi
-    TEXT=$("$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" 2>/dev/null)
+    case "$MODE" in
+        default)
+            "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV"
+            exit 0
+            ;;
+        print)
+            "$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV" --dual
+            exit 0
+            ;;
+        clip|type)
+            TEXT="$("$VENV/bin/python3" "$TRANSCRIBE" "$TMPWAV")"
+            ;;
+    esac
 fi
 
 if [[ -z "${TEXT:-}" ]]; then
@@ -255,12 +256,21 @@ fi
 # --- Output ---
 case "$MODE" in
     type)
+        # Strip newlines/tabs/control chars so --type without --submit cannot press Enter.
+        CLEAN_TEXT="$(printf '%s' "$TEXT" | tr '\r\n\t' '   ' | tr -d '[:cntrl:]')"
+        if [[ -z "$CLEAN_TEXT" ]]; then
+            echo "[voice-input] No speech detected." >&2
+            exit 0
+        fi
         sleep 0.1
-        xdotool type --clearmodifiers --delay 20 "$TEXT"
-        [[ "$SUBMIT" == true ]] && xdotool key Return
+        xdotool type --clearmodifiers --delay 20 -- "$CLEAN_TEXT"
+        if [[ "$SUBMIT" == true ]]; then
+            xdotool key Return
+        fi
         ;;
     clip)
-        echo -n "$TEXT" | xclip -selection clipboard
+        # Detach stdout/stderr so xclip's forked selection daemon never hangs callers.
+        printf '%s' "$TEXT" | xclip -selection clipboard >/dev/null 2>&1
         echo "[voice-input] Copied to clipboard." >&2
         ;;
 esac

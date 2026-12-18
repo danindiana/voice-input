@@ -55,7 +55,8 @@ No Python. No subprocesses. One `cargo build --release`.
 
 - [ ] Global hotkey via `xbindkeys` — launch `voice-input --mode type` without a second terminal
 - [ ] Normalize mic gain (127/127 = +23.81 dB) once confirmed no clipping at 100%
-- [ ] Add `--model-path` option to voice-wizard Options page
+- [x] Add `--model-path` option to voice-wizard Options page
+- [x] Add Wayland typing fallback (`wtype` / `ydotool`) to `voice-input --mode type`
 
 ---
 

@@ -77,7 +77,33 @@ pub(super) fn draw_mode_select(frame: &mut Frame, app: &App, area: Rect, t: &The
 fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>> {
     let model_row = (
         "--model",
-        format!("[{}]  Space to cycle: {}", app.model(), MODELS.join(" → ")),
+        if app.custom_model_path().is_some() {
+            format!("[{}]  (overridden by --model-path)", app.model())
+        } else {
+            format!("[{}]  Space to cycle: {}", app.model(), MODELS.join(" → "))
+        },
+    );
+
+    let model_path_row = (
+        "--model-path",
+        if app.editing_model_path {
+            format!(
+                "[{}▏]  Enter/Esc: done · Ctrl-U: clear",
+                text::sanitize_single_line(&app.opt_model_path)
+            )
+        } else if let Some(mp) = app.custom_model_path() {
+            let exists_tag = if std::path::Path::new(mp).is_file() {
+                "found"
+            } else {
+                "not found"
+            };
+            format!(
+                "[{}] ({exists_tag})  Space: edit · Backspace: clear",
+                text::sanitize_single_line(mp)
+            )
+        } else {
+            "[default]  Space: set custom GGML .bin path".to_string()
+        },
     );
 
     let rows: Vec<(&'static str, String)> = match mode {
@@ -92,8 +118,9 @@ fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>
                 .to_string(),
             ),
             model_row,
+            model_path_row,
         ],
-        Mode::Print | Mode::Clip => vec![model_row],
+        Mode::Print | Mode::Clip => vec![model_row, model_path_row],
         Mode::Ambient => vec![
             (
                 "--no-save",
@@ -114,6 +141,7 @@ fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>
                 .to_string(),
             ),
             model_row,
+            model_path_row,
         ],
     };
 
@@ -190,11 +218,13 @@ pub(super) fn draw_options(frame: &mut Frame, app: &App, area: Rect, t: &Theme) 
         chunks[2],
     );
 
+    let hint = if app.editing_model_path {
+        "  Type path · Backspace: delete · Ctrl-U: clear · Enter / Esc: finish editing"
+    } else {
+        "  ↑/↓: move   Space: toggle / edit   Backspace: clear path   → / Enter: continue   ← back"
+    };
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            "  ↑/↓: move   Space: toggle / cycle model   → / Enter: continue   ← back",
-            Style::default().fg(t.dim),
-        )),
+        Paragraph::new(Span::styled(hint, Style::default().fg(t.dim))),
         chunks[3],
     );
 }

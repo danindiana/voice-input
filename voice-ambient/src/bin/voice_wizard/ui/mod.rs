@@ -136,6 +136,8 @@ mod tests {
                     app.page = page;
                     app.selected_mode = selected_mode;
                     app.opt_db_enabled = true;
+                    app.opt_model_path = "\x1b[31m/tmp/bad\r\n🎤.bin\x07\0".to_string();
+                    app.editing_model_path = page == Page::Options;
                     app.launch_status = Some(LaunchStatus::Err(
                         "\x1b[2JClipboard \r\nエラー🎤\x07\0".to_string(),
                     ));

@@ -34,7 +34,14 @@ pub(crate) fn build_command_spec(app: &App, home: Option<&Path>) -> CommandSpec 
 
     let mut args = vec!["--mode".to_string(), mode.as_str().to_string()];
 
-    if app.model() != "large-v3" {
+    if let Some(mp) = app.custom_model_path() {
+        if mp.starts_with('-') {
+            args.push(format!("--model-path={mp}"));
+        } else {
+            args.push("--model-path".to_string());
+            args.push(mp.to_string());
+        }
+    } else if app.model() != "large-v3" {
         args.push("--model".to_string());
         args.push(app.model().to_string());
     }
@@ -159,5 +166,30 @@ mod tests {
         let newline_home = Path::new("/home/alice\nrm -rf /");
         let shell = build_command_spec(&app, Some(newline_home)).to_shell_string();
         assert!(!shell.contains('\n'), "clipboard command must be single-line");
+    }
+
+    #[test]
+    fn command_spec_custom_model_path_overrides_model_and_quotes_safely() {
+        let mut app = App::with_theme(Vec::new(), 0);
+        app.selected_mode = Some(Mode::Print);
+        app.opt_model_idx = 2; // medium (overridden by --model-path)
+        app.opt_model_path = "/opt/my models/ggml-custom.bin".to_string();
+
+        let spec = build_command_spec(&app, Some(Path::new("/home/alice")));
+        assert_eq!(
+            spec.args,
+            vec!["--mode", "print", "--model-path", "/opt/my models/ggml-custom.bin"]
+        );
+        assert_eq!(
+            spec.to_shell_string(),
+            "voice-input --mode print --model-path '/opt/my models/ggml-custom.bin'"
+        );
+
+        app.opt_model_path = "-leading-dash.bin".to_string();
+        let dash = build_command_spec(&app, Some(Path::new("/home/alice")));
+        assert_eq!(
+            dash.args,
+            vec!["--mode", "print", "--model-path=-leading-dash.bin"]
+        );
     }
 }

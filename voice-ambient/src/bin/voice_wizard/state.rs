@@ -1,6 +1,8 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 use voice_ambient::theme::{self, Theme, THEMES};
 
+const MAX_MODEL_PATH_CHARS: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     Welcome,
@@ -40,7 +42,7 @@ impl Mode {
         (
             Mode::Type,
             "type   ",
-            "record speech → transcribe → type into active window (X11)",
+            "record speech → transcribe → type into active window (X11/Wayland)",
         ),
         (
             Mode::Print,
@@ -115,6 +117,8 @@ pub(crate) struct App {
     pub(crate) opt_no_save: bool,
     pub(crate) opt_db_enabled: bool,
     pub(crate) opt_model_idx: usize,
+    pub(crate) opt_model_path: String,
+    pub(crate) editing_model_path: bool,
     pub(crate) opt_cursor: usize,
     pub(crate) launch_status: Option<LaunchStatus>,
     pub(crate) theme_idx: usize,
@@ -136,6 +140,8 @@ impl App {
             opt_no_save: false,
             opt_db_enabled: false,
             opt_model_idx: 0,
+            opt_model_path: String::new(),
+            editing_model_path: false,
             opt_cursor: 0,
             launch_status: None,
             theme_idx: theme_idx % THEMES.len(),
@@ -147,6 +153,11 @@ impl App {
         MODELS[self.opt_model_idx % MODELS.len()]
     }
 
+    pub(crate) fn custom_model_path(&self) -> Option<&str> {
+        let trimmed = self.opt_model_path.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    }
+
     pub(crate) fn theme(&self) -> &'static Theme {
         theme::theme_at(self.theme_idx)
     }
@@ -154,13 +165,18 @@ impl App {
 
 pub(crate) fn option_count(mode: Mode) -> usize {
     match mode {
-        Mode::Type => 2,
-        Mode::Print | Mode::Clip => 1,
-        Mode::Ambient => 3,
+        Mode::Type => 3,         // --submit, --model, --model-path
+        Mode::Print | Mode::Clip => 2, // --model, --model-path
+        Mode::Ambient => 4,      // --no-save, --db, --model, --model-path
     }
 }
 
+pub(crate) fn is_model_path_row(mode: Mode, cursor: usize) -> bool {
+    cursor == option_count(mode).saturating_sub(1)
+}
+
 pub(crate) fn advance_page(app: &mut App) {
+    app.editing_model_path = false;
     match app.page {
         Page::Welcome => app.page = Page::SystemCheck,
         Page::SystemCheck => app.page = Page::ModeSelect,
@@ -178,6 +194,7 @@ pub(crate) fn advance_page(app: &mut App) {
 }
 
 pub(crate) fn retreat_page(app: &mut App) {
+    app.editing_model_path = false;
     match app.page {
         Page::Welcome => {}
         Page::SystemCheck => app.page = Page::Welcome,
@@ -191,18 +208,26 @@ pub(crate) fn toggle_current_option(app: &mut App) {
     let Some(mode) = app.selected_mode else {
         return;
     };
+    if is_model_path_row(mode, app.opt_cursor) {
+        app.editing_model_path = true;
+        return;
+    }
     match mode {
         Mode::Type => match app.opt_cursor {
             0 => app.opt_submit = !app.opt_submit,
-            _ => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            1 => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            _ => {}
         },
         Mode::Print | Mode::Clip => {
-            app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len();
+            if app.opt_cursor == 0 {
+                app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len();
+            }
         }
         Mode::Ambient => match app.opt_cursor {
             0 => app.opt_no_save = !app.opt_no_save,
             1 => app.opt_db_enabled = !app.opt_db_enabled,
-            _ => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            2 => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            _ => {}
         },
     }
 }
@@ -211,12 +236,40 @@ fn is_plain_key(mods: KeyModifiers) -> bool {
     !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
+fn handle_model_path_edit_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    match code {
+        KeyCode::Enter | KeyCode::Esc => {
+            app.editing_model_path = false;
+        }
+        KeyCode::Backspace => {
+            app.opt_model_path.pop();
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+            app.opt_model_path.clear();
+        }
+        KeyCode::Char(c)
+            if is_plain_key(mods)
+                && !c.is_control()
+                && app.opt_model_path.chars().count() < MAX_MODEL_PATH_CHARS =>
+        {
+            app.opt_model_path.push(c);
+        }
+        _ => {}
+    }
+}
+
 /// Pure key-event state transition. Side effects (clipboard, exec, theme persistence)
 /// are returned as a [`WizardAction`] for the caller to execute.
 pub(crate) fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> WizardAction {
     // Ctrl+C always quits
     if matches!(code, KeyCode::Char('c' | 'C')) && mods.contains(KeyModifiers::CONTROL) {
         app.quit = true;
+        return WizardAction::None;
+    }
+
+    // Inline text entry for `--model-path` captures normal keys before global shortcuts.
+    if app.page == Page::Options && app.editing_model_path {
+        handle_model_path_edit_key(app, code, mods);
         return WizardAction::None;
     }
 
@@ -264,6 +317,9 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Wi
                 .selected_mode
                 .map(|m| option_count(m).saturating_sub(1))
                 .unwrap_or(0);
+            let on_model_path = app
+                .selected_mode
+                .is_some_and(|m| is_model_path_row(m, app.opt_cursor));
             match code {
                 KeyCode::Char('q' | 'Q') | KeyCode::Esc => app.quit = true,
                 KeyCode::Up => {
@@ -275,6 +331,9 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Wi
                     }
                 }
                 KeyCode::Char(' ') => toggle_current_option(app),
+                KeyCode::Backspace | KeyCode::Delete if on_model_path => {
+                    app.opt_model_path.clear();
+                }
                 KeyCode::Right | KeyCode::Enter => advance_page(app),
                 KeyCode::Left => retreat_page(app),
                 _ => {}
@@ -304,7 +363,6 @@ mod tests {
         let mut app = test_app();
         assert_eq!(app.page, Page::Welcome);
 
-        // Retreating from Welcome stays on Welcome
         handle_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
         assert_eq!(app.page, Page::Welcome);
 
@@ -314,7 +372,6 @@ mod tests {
         handle_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
         assert_eq!(app.page, Page::ModeSelect);
 
-        // Select Ambient (index 3) and clamp Down at max
         for _ in 0..10 {
             handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         }
@@ -326,12 +383,10 @@ mod tests {
         handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.page, Page::Launch);
 
-        // Advancing at Launch is a no-op
         handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.page, Page::Launch);
         assert!(!app.quit);
 
-        // Retreat back to Welcome
         handle_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
         assert_eq!(app.page, Page::Options);
         handle_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
@@ -343,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn options_toggle_and_model_cycle() {
+    fn options_toggle_model_cycle_and_model_path_editing() {
         let mut app = test_app();
         app.page = Page::Options;
         app.selected_mode = Some(Mode::Ambient);
@@ -359,13 +414,41 @@ mod tests {
         handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert!(app.opt_db_enabled);
 
-        // Cursor 2: --model (and clamp beyond max)
-        handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        // Cursor 2: --model
         handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.opt_cursor, 2);
         assert_eq!(app.model(), "large-v3");
         handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(app.model(), "large-v2");
+
+        // Cursor 3: --model-path (and clamp beyond max)
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.opt_cursor, 3);
+        handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.editing_model_path);
+
+        // Typing 'q' and 't' while editing appends characters rather than quitting/cycling theme
+        for ch in "/tmp/qt.bin".chars() {
+            assert_eq!(
+                handle_key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE),
+                WizardAction::None
+            );
+        }
+        assert!(!app.quit);
+        assert_eq!(app.theme_idx, 0);
+        assert_eq!(app.custom_model_path(), Some("/tmp/qt.bin"));
+
+        // Backspace trims last char, Enter exits edit mode
+        handle_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.custom_model_path(), Some("/tmp/qt.bi"));
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.editing_model_path);
+        assert_eq!(app.page, Page::Options);
+
+        // Backspace on the row (not editing) clears the path
+        handle_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.custom_model_path(), None);
     }
 
     #[test]
@@ -390,7 +473,6 @@ mod tests {
             WizardAction::SaveTheme(1)
         );
 
-        // Ctrl+C quits even on Launch page (does NOT copy)
         assert_eq!(
             handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
             WizardAction::None
@@ -403,7 +485,6 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Launch;
 
-        // Ctrl+T and Alt+T must not cycle theme
         assert_eq!(
             handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL),
             WizardAction::None
@@ -414,7 +495,6 @@ mod tests {
         );
         assert_eq!(app.theme_idx, 0);
 
-        // Ctrl+Q / Alt+Q / Ctrl+L / Alt+C must not quit, launch, or copy
         assert_eq!(
             handle_key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL),
             WizardAction::None
@@ -433,7 +513,6 @@ mod tests {
         );
         assert!(!app.quit);
 
-        // Out-of-bounds mode cursor defaults safely to Mode::Type
         assert_eq!(Mode::from_cursor(999), Mode::Type);
     }
 }

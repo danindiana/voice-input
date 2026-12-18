@@ -1,5 +1,7 @@
 use crossterm::event::{KeyCode, KeyModifiers};
+use voice_ambient::config::UserConfig;
 use voice_ambient::theme::{self, Theme, THEMES};
+use voice_ambient::whisper_infer;
 
 const MAX_MODEL_PATH_CHARS: usize = 512;
 
@@ -70,6 +72,23 @@ impl Mode {
         }
     }
 
+    pub(crate) fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "type" => Some(Mode::Type),
+            "print" => Some(Mode::Print),
+            "clip" => Some(Mode::Clip),
+            "ambient" => Some(Mode::Ambient),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_cursor(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|(m, _, _)| *m == self)
+            .unwrap_or(0)
+    }
+
     pub(crate) fn from_cursor(cursor: usize) -> Self {
         Self::ALL
             .get(cursor)
@@ -104,20 +123,31 @@ pub(crate) enum WizardAction {
     Copy,
     Launch,
     SaveTheme(usize),
+    RefreshChecks,
+    SaveConfig,
 }
 
 pub(crate) const MODELS: &[&str] = &["large-v3", "large-v2", "medium", "small", "base", "tiny"];
+pub(crate) const LANGUAGES: &[&str] = &["en", "auto", "es", "fr", "de", "ja", "zh"];
 
 pub(crate) struct App {
     pub(crate) page: Page,
     pub(crate) checks: Vec<CheckResult>,
+    pub(crate) base_config: UserConfig,
     pub(crate) mode_cursor: usize,
     pub(crate) selected_mode: Option<Mode>,
     pub(crate) opt_submit: bool,
+    pub(crate) opt_auto_stop: bool,
     pub(crate) opt_no_save: bool,
     pub(crate) opt_db_enabled: bool,
+    pub(crate) custom_db_path: Option<String>,
+    pub(crate) lang_choices: Vec<String>,
+    pub(crate) opt_lang_idx: usize,
+    pub(crate) model_choices: Vec<String>,
     pub(crate) opt_model_idx: usize,
     pub(crate) opt_model_path: String,
+    pub(crate) model_path_exists: bool,
+    pub(crate) installed_models: Vec<Option<u64>>,
     pub(crate) editing_model_path: bool,
     pub(crate) opt_cursor: usize,
     pub(crate) launch_status: Option<LaunchStatus>,
@@ -125,22 +155,79 @@ pub(crate) struct App {
     pub(crate) quit: bool,
 }
 
+fn scan_installed_models(models: &[String]) -> Vec<Option<u64>> {
+    models
+        .iter()
+        .map(|m| whisper_infer::installed_model_size(m))
+        .collect()
+}
+
 impl App {
-    pub(crate) fn new(checks: Vec<CheckResult>) -> Self {
-        Self::with_theme(checks, theme::load_theme_idx())
+    pub(crate) fn from_config(checks: Vec<CheckResult>, cfg: &UserConfig) -> Self {
+        let mut app = Self::with_theme_and_config(checks, theme::load_theme_idx(), cfg);
+        app.refresh_installed_models();
+        app
     }
 
-    pub(crate) fn with_theme(checks: Vec<CheckResult>, theme_idx: usize) -> Self {
+    pub(crate) fn with_theme_and_config(
+        checks: Vec<CheckResult>,
+        theme_idx: usize,
+        cfg: &UserConfig,
+    ) -> Self {
+        let mode_cursor = cfg
+            .mode
+            .as_deref()
+            .and_then(Mode::from_str_name)
+            .map(Mode::to_cursor)
+            .unwrap_or(0);
+
+        let mut model_choices: Vec<String> = MODELS.iter().map(|s| (*s).to_string()).collect();
+        let opt_model_idx = match cfg.model.as_deref() {
+            Some(m) => {
+                if let Some(pos) = model_choices.iter().position(|c| c == m) {
+                    pos
+                } else {
+                    model_choices.push(m.to_string());
+                    model_choices.len() - 1
+                }
+            }
+            None => 0,
+        };
+
+        let mut lang_choices: Vec<String> = LANGUAGES.iter().map(|s| (*s).to_string()).collect();
+        let opt_lang_idx = match cfg.language.as_deref() {
+            Some(l) => {
+                if let Some(pos) = lang_choices.iter().position(|c| c == l) {
+                    pos
+                } else {
+                    lang_choices.push(l.to_string());
+                    lang_choices.len() - 1
+                }
+            }
+            None => 0,
+        };
+
+        let opt_model_path = cfg.model_path.clone().unwrap_or_default();
+        let model_count = model_choices.len();
+
         App {
             page: Page::Welcome,
             checks,
-            mode_cursor: 0,
+            base_config: cfg.clone(),
+            mode_cursor,
             selected_mode: None,
-            opt_submit: false,
-            opt_no_save: false,
-            opt_db_enabled: false,
-            opt_model_idx: 0,
-            opt_model_path: String::new(),
+            opt_submit: cfg.submit.unwrap_or(false),
+            opt_auto_stop: cfg.auto_stop.unwrap_or(false),
+            opt_no_save: cfg.no_save.unwrap_or(false),
+            opt_db_enabled: cfg.db.is_some(),
+            custom_db_path: cfg.db.clone(),
+            lang_choices,
+            opt_lang_idx,
+            model_choices,
+            opt_model_idx,
+            opt_model_path,
+            model_path_exists: false,
+            installed_models: vec![None; model_count],
             editing_model_path: false,
             opt_cursor: 0,
             launch_status: None,
@@ -149,8 +236,41 @@ impl App {
         }
     }
 
-    pub(crate) fn model(&self) -> &'static str {
-        MODELS[self.opt_model_idx % MODELS.len()]
+    #[cfg(test)]
+    pub(crate) fn with_theme(checks: Vec<CheckResult>, theme_idx: usize) -> Self {
+        Self::with_theme_and_config(checks, theme_idx, &UserConfig::default())
+    }
+
+    pub(crate) fn refresh_installed_models(&mut self) {
+        self.installed_models = scan_installed_models(&self.model_choices);
+        self.refresh_model_path_status();
+    }
+
+    pub(crate) fn refresh_model_path_status(&mut self) {
+        self.model_path_exists = self
+            .custom_model_path()
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        self.model_choices
+            .get(self.opt_model_idx % self.model_choices.len().max(1))
+            .map(String::as_str)
+            .unwrap_or("large-v3")
+    }
+
+    pub(crate) fn current_model_installed_size(&self) -> Option<u64> {
+        self.installed_models
+            .get(self.opt_model_idx % self.model_choices.len().max(1))
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        self.lang_choices
+            .get(self.opt_lang_idx % self.lang_choices.len().max(1))
+            .map(String::as_str)
+            .unwrap_or("en")
     }
 
     pub(crate) fn custom_model_path(&self) -> Option<&str> {
@@ -165,9 +285,9 @@ impl App {
 
 pub(crate) fn option_count(mode: Mode) -> usize {
     match mode {
-        Mode::Type => 3,         // --submit, --model, --model-path
-        Mode::Print | Mode::Clip => 2, // --model, --model-path
-        Mode::Ambient => 4,      // --no-save, --db, --model, --model-path
+        Mode::Type => 5,               // --submit, --auto-stop, --lang, --model, --model-path
+        Mode::Print | Mode::Clip => 4, // --auto-stop, --lang, --model, --model-path
+        Mode::Ambient => 5,            // --no-save, --db, --lang, --model, --model-path
     }
 }
 
@@ -212,21 +332,27 @@ pub(crate) fn toggle_current_option(app: &mut App) {
         app.editing_model_path = true;
         return;
     }
+    let lang_len = app.lang_choices.len().max(1);
+    let model_len = app.model_choices.len().max(1);
     match mode {
         Mode::Type => match app.opt_cursor {
             0 => app.opt_submit = !app.opt_submit,
-            1 => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            1 => app.opt_auto_stop = !app.opt_auto_stop,
+            2 => app.opt_lang_idx = (app.opt_lang_idx + 1) % lang_len,
+            3 => app.opt_model_idx = (app.opt_model_idx + 1) % model_len,
             _ => {}
         },
-        Mode::Print | Mode::Clip => {
-            if app.opt_cursor == 0 {
-                app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len();
-            }
-        }
+        Mode::Print | Mode::Clip => match app.opt_cursor {
+            0 => app.opt_auto_stop = !app.opt_auto_stop,
+            1 => app.opt_lang_idx = (app.opt_lang_idx + 1) % lang_len,
+            2 => app.opt_model_idx = (app.opt_model_idx + 1) % model_len,
+            _ => {}
+        },
         Mode::Ambient => match app.opt_cursor {
             0 => app.opt_no_save = !app.opt_no_save,
             1 => app.opt_db_enabled = !app.opt_db_enabled,
-            2 => app.opt_model_idx = (app.opt_model_idx + 1) % MODELS.len(),
+            2 => app.opt_lang_idx = (app.opt_lang_idx + 1) % lang_len,
+            3 => app.opt_model_idx = (app.opt_model_idx + 1) % model_len,
             _ => {}
         },
     }
@@ -240,11 +366,12 @@ fn handle_model_path_edit_key(app: &mut App, code: KeyCode, mods: KeyModifiers) 
     match code {
         KeyCode::Enter | KeyCode::Esc => {
             app.editing_model_path = false;
+            app.refresh_model_path_status();
         }
         KeyCode::Backspace => {
             app.opt_model_path.pop();
         }
-        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('u' | 'U') if mods.contains(KeyModifiers::CONTROL) => {
             app.opt_model_path.clear();
         }
         KeyCode::Char(c)
@@ -291,6 +418,7 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Wi
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => app.quit = true,
             KeyCode::Char('c' | 'C') => return WizardAction::Copy,
             KeyCode::Char('l' | 'L') => return WizardAction::Launch,
+            KeyCode::Char('s' | 'S') => return WizardAction::SaveConfig,
             KeyCode::Left => retreat_page(app),
             KeyCode::Right | KeyCode::Enter => {}
             _ => {}
@@ -333,13 +461,21 @@ pub(crate) fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Wi
                 KeyCode::Char(' ') => toggle_current_option(app),
                 KeyCode::Backspace | KeyCode::Delete if on_model_path => {
                     app.opt_model_path.clear();
+                    app.model_path_exists = false;
                 }
                 KeyCode::Right | KeyCode::Enter => advance_page(app),
                 KeyCode::Left => retreat_page(app),
                 _ => {}
             }
         }
-        Page::Welcome | Page::SystemCheck => match code {
+        Page::SystemCheck => match code {
+            KeyCode::Char('q' | 'Q') | KeyCode::Esc => app.quit = true,
+            KeyCode::Char('r' | 'R') => return WizardAction::RefreshChecks,
+            KeyCode::Right | KeyCode::Enter => advance_page(app),
+            KeyCode::Left => retreat_page(app),
+            _ => {}
+        },
+        Page::Welcome => match code {
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => app.quit = true,
             KeyCode::Right | KeyCode::Enter => advance_page(app),
             KeyCode::Left => retreat_page(app),
@@ -414,17 +550,24 @@ mod tests {
         handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert!(app.opt_db_enabled);
 
-        // Cursor 2: --model
+        // Cursor 2: --lang
         handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.opt_cursor, 2);
+        assert_eq!(app.language(), "en");
+        handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(app.language(), "auto");
+
+        // Cursor 3: --model
+        handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.opt_cursor, 3);
         assert_eq!(app.model(), "large-v3");
         handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(app.model(), "large-v2");
 
-        // Cursor 3: --model-path (and clamp beyond max)
+        // Cursor 4: --model-path (and clamp beyond max)
         handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(app.opt_cursor, 3);
+        assert_eq!(app.opt_cursor, 4);
         handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert!(app.editing_model_path);
 
@@ -469,8 +612,22 @@ mod tests {
             WizardAction::Launch
         );
         assert_eq!(
+            handle_key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE),
+            WizardAction::SaveConfig
+        );
+        assert_eq!(
+            handle_key(&mut app, KeyCode::Char('S'), KeyModifiers::SHIFT),
+            WizardAction::SaveConfig
+        );
+        assert_eq!(
             handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE),
             WizardAction::SaveTheme(1)
+        );
+
+        app.page = Page::SystemCheck;
+        assert_eq!(
+            handle_key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE),
+            WizardAction::RefreshChecks
         );
 
         assert_eq!(
@@ -478,6 +635,31 @@ mod tests {
             WizardAction::None
         );
         assert!(app.quit);
+    }
+
+    #[test]
+    fn from_config_preloads_saved_defaults_and_preserves_custom_choices() {
+        let cfg = UserConfig {
+            mode: Some("clip".to_string()),
+            model: Some("large-v3-turbo".to_string()),
+            model_path: Some("/opt/custom.bin".to_string()),
+            language: Some("ko".to_string()),
+            db: Some("/data/notes.db".to_string()),
+            auto_stop: Some(true),
+            silence_ms: Some(1200),
+            submit: Some(true),
+            no_save: Some(true),
+        };
+        let app = App::with_theme_and_config(Vec::new(), 0, &cfg);
+        assert_eq!(Mode::from_cursor(app.mode_cursor), Mode::Clip);
+        assert_eq!(app.model(), "large-v3-turbo");
+        assert_eq!(app.language(), "ko");
+        assert_eq!(app.custom_model_path(), Some("/opt/custom.bin"));
+        assert_eq!(app.custom_db_path.as_deref(), Some("/data/notes.db"));
+        assert!(app.opt_auto_stop);
+        assert!(app.opt_submit);
+        assert!(app.opt_no_save);
+        assert!(app.opt_db_enabled);
     }
 
     #[test]

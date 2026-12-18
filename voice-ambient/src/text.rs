@@ -19,16 +19,17 @@ pub fn validate_db_path(path: &str) -> Result<&str, String> {
     }
     if path != ":memory:" {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let safe = sanitize_single_line(path);
             if meta.file_type().is_symlink() {
-                return Err(format!("database path '{}' must not be a symlink", path));
+                return Err(format!("database path '{}' must not be a symlink", safe));
             }
             if meta.is_dir() {
-                return Err(format!("database path '{}' is a directory", path));
+                return Err(format!("database path '{}' is a directory", safe));
             }
             if !meta.file_type().is_file() {
                 return Err(format!(
                     "database path '{}' is not a regular file",
-                    path
+                    safe
                 ));
             }
         }

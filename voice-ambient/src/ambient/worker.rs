@@ -25,6 +25,7 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) struct WhisperWorkerConfig {
     pub(crate) model_name: String,
     pub(crate) model_path: Option<PathBuf>,
+    pub(crate) language: String,
     pub(crate) sample_rate: u32,
     pub(crate) db_path: Option<String>,
     pub(crate) save_transcript: bool,
@@ -66,20 +67,33 @@ fn create_unique_transcript_file() -> Result<(File, String), String> {
     Err("could not allocate unique transcript filename".to_string())
 }
 
+pub(crate) struct WorkerSignals {
+    pub(crate) running: Arc<AtomicBool>,
+    pub(crate) paused: Arc<AtomicBool>,
+    pub(crate) model_ready: Arc<AtomicBool>,
+    pub(crate) busy_skipped: Arc<AtomicBool>,
+}
+
 pub(crate) fn spawn_whisper(
     cfg: WhisperWorkerConfig,
     chunk_rx: Receiver<Vec<i16>>,
     tx: Sender<Update>,
-    running: Arc<AtomicBool>,
-    busy_skipped: Arc<AtomicBool>,
+    signals: WorkerSignals,
 ) -> thread::JoinHandle<()> {
     let WhisperWorkerConfig {
         model_name,
         model_path,
+        language,
         sample_rate,
         db_path,
         save_transcript,
     } = cfg;
+    let WorkerSignals {
+        running,
+        paused,
+        model_ready,
+        busy_skipped,
+    } = signals;
 
     thread::spawn(move || {
         let load_label = match &model_path {
@@ -95,24 +109,30 @@ pub(crate) fn spawn_whisper(
         let mut report = |msg: &str| {
             let _ = tx_status.send(Update::Status(StatusLevel::Ok, msg.to_string()));
         };
-        let ctx_res = match &model_path {
+        let loaded_res = match &model_path {
             Some(p) => match p.to_str() {
-                Some(s) => whisper_infer::try_load_ctx_quiet(s, &mut report),
+                Some(s) => whisper_infer::try_load_model_quiet(s, &mut report),
                 None => Err("model path is not valid UTF-8".to_string()),
             },
-            None => whisper_infer::try_load_ctx_with_fallback_quiet(&model_name, &mut report),
+            None => whisper_infer::try_load_model_with_fallback_quiet(&model_name, &mut report),
         };
 
-        let ctx = match ctx_res {
-            Ok(c) => c,
+        let loaded = match loaded_res {
+            Ok(m) => m,
             Err(e) => {
                 let _ = tx.send(Update::FatalError(format!("Model error: {e}")));
-                // Keep TUI visible until the user quits so the error message can be read.
                 for _ in chunk_rx {}
                 let _ = tx.send(Update::Quit);
                 return;
             }
         };
+
+        let _ = tx.send(Update::LoadedInfo {
+            backend: loaded.backend,
+            model: loaded.model_label,
+            sample_rate,
+            language: language.clone(),
+        });
 
         // Bail out immediately if the user quit while the model was loading —
         // avoids creating empty DB sessions or 0-byte transcript files.
@@ -121,7 +141,7 @@ pub(crate) fn spawn_whisper(
             return;
         }
 
-        let mut state = match quiet_stderr(|| ctx.create_state()) {
+        let mut state = match quiet_stderr(|| loaded.ctx.create_state()) {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.send(Update::FatalError(format!("Whisper state error: {e}")));
@@ -183,7 +203,13 @@ pub(crate) fn spawn_whisper(
             }
         }
 
+        // Signal audio worker that Whisper is initialized and ready to accept chunks.
+        model_ready.store(true, Ordering::Release);
+
         for chunk in chunk_rx {
+            if paused.load(Ordering::Acquire) {
+                continue;
+            }
             let cleared_busy = busy_skipped.swap(false, Ordering::AcqRel);
             if cleared_busy {
                 match &persistent_status {
@@ -196,10 +222,19 @@ pub(crate) fn spawn_whisper(
                 }
             }
 
-            match whisper_infer::transcribe_with_state(&mut state, &chunk, sample_rate, true) {
+            match whisper_infer::transcribe_with_state(
+                &mut state,
+                &chunk,
+                sample_rate,
+                Some(&language),
+                true,
+            ) {
                 Ok(Some(raw_text)) => {
                     let ts = db::now_iso();
                     let clean_line = sanitize_single_line(&raw_text);
+                    if clean_line.trim().is_empty() {
+                        continue;
+                    }
                     if let Some((ref c, sid)) = db_session {
                         if let Err(e) = db::record_utterance(c, sid, &ts, &clean_line) {
                             let msg = format!("Recording (DB write err: {e})");
@@ -239,14 +274,19 @@ pub(crate) fn spawn_whisper(
 }
 
 /// Starts cpal audio capture and a processing thread.
-/// Returns the live audio stream, the negotiated capture sample rate, and the
-/// processing thread's join handle so shutdown can join it cleanly.
+/// Respects `paused` (flattening audio levels and discarding buffered audio
+/// while paused so muted speech is never transcribed).
 pub(crate) fn spawn_audio(
     tx: Sender<Update>,
     chunk_tx: SyncSender<Vec<i16>>,
-    running: Arc<AtomicBool>,
-    busy_skipped: Arc<AtomicBool>,
+    signals: WorkerSignals,
 ) -> Result<(cpal::Stream, u32, thread::JoinHandle<()>), String> {
+    let WorkerSignals {
+        running,
+        paused,
+        model_ready,
+        busy_skipped,
+    } = signals;
     let device = find_pipewire_device()?;
     let cap = resolve_input_config(&device);
     let sample_rate = cap.sample_rate;
@@ -259,6 +299,7 @@ pub(crate) fn spawn_audio(
 
     let shared: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(initial_cap)));
     let shared_cb = shared.clone();
+    let paused_cb = paused.clone();
     let tx_err = tx.clone();
 
     let stream = quiet_stderr(|| {
@@ -266,6 +307,9 @@ pub(crate) fn spawn_audio(
             .build_input_stream(
                 &cap.stream_config,
                 move |data: &[i16], _| {
+                    if paused_cb.load(Ordering::Acquire) {
+                        return;
+                    }
                     if let Ok(mut guard) = shared_cb.try_lock() {
                         append_downmixed_i16(&mut guard, data, channels, max_shared_samples);
                     }
@@ -294,6 +338,20 @@ pub(crate) fn spawn_audio(
         while running.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(20));
 
+            if paused.load(Ordering::Acquire) {
+                // Deterministically drain any pre-pause samples and flatten VU meter.
+                {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clear();
+                }
+                chunk_buf.clear();
+                if level_last.elapsed() >= LEVEL_INTERVAL {
+                    let _ = tx.send(Update::Level(0.0));
+                    level_last = Instant::now();
+                }
+                continue;
+            }
+
             scratch.clear();
             {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,11 +359,16 @@ pub(crate) fn spawn_audio(
             }
 
             if !scratch.is_empty() {
-                chunk_buf.extend_from_slice(&scratch);
-
                 if level_last.elapsed() >= LEVEL_INTERVAL {
                     let _ = tx.send(Update::Level(rms_i16(&scratch)));
                     level_last = Instant::now();
+                }
+
+                // Do not buffer or queue Whisper chunks until the model finishes loading.
+                if model_ready.load(Ordering::Acquire) {
+                    chunk_buf.extend_from_slice(&scratch);
+                } else {
+                    chunk_buf.clear();
                 }
             }
 
@@ -325,8 +388,10 @@ pub(crate) fn spawn_audio(
             }
         }
 
-        // Flush any meaningful trailing speech (>= 0.5 s) before closing chunk_tx.
-        if chunk_buf.len() >= min_flush_samples {
+        if model_ready.load(Ordering::Acquire)
+            && !paused.load(Ordering::Acquire)
+            && chunk_buf.len() >= min_flush_samples
+        {
             let _ = chunk_tx.try_send(chunk_buf);
         }
     });

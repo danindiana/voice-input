@@ -2,15 +2,16 @@ use std::path::Path;
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use voice_ambient::audio::{quiet_stderr, PIPEWIRE_DEVICE};
+use voice_ambient::config::UserConfig;
 use voice_ambient::process;
 use voice_ambient::whisper_infer;
 
 use crate::state::{CheckResult, CheckStatus};
 
-pub(crate) fn run_checks() -> Vec<CheckResult> {
+pub(crate) fn run_checks(cfg: &UserConfig) -> Vec<CheckResult> {
     vec![
         check_gpu(),
-        check_whisper_model(),
+        check_whisper_model(cfg),
         check_audio_device(),
         check_binary("voice-input", "voice-input binary"),
         check_binary("voice-ambient", "voice-ambient binary"),
@@ -43,19 +44,38 @@ fn check_gpu() -> CheckResult {
     }
 }
 
-fn check_whisper_model() -> CheckResult {
-    let requested = match std::env::var("VOICE_WHISPER_MODEL") {
-        Ok(v) if !v.is_empty() => match whisper_infer::validate_model_name(&v) {
+fn check_whisper_model(cfg: &UserConfig) -> CheckResult {
+    let env_model = std::env::var("VOICE_WHISPER_MODEL")
+        .ok()
+        .filter(|v| !v.is_empty());
+
+    // Match voice-input precedence: VOICE_WHISPER_MODEL > config.model_path > config.model > large-v3
+    if env_model.is_none() {
+        if let Some(ref mp) = cfg.model_path {
+            let (status, detail) = match whisper_infer::validate_model_path(mp) {
+                Ok(_) => (CheckStatus::Pass, mp.clone()),
+                Err(e) => (CheckStatus::Fail, format!("config model_path: {e}")),
+            };
+            return CheckResult {
+                label: "Whisper model",
+                status,
+                detail,
+            };
+        }
+    }
+
+    let requested = match env_model.or_else(|| cfg.model.clone()) {
+        Some(v) => match whisper_infer::validate_model_name(&v) {
             Ok(_) => v,
             Err(e) => {
                 return CheckResult {
                     label: "Whisper model",
                     status: CheckStatus::Fail,
-                    detail: format!("invalid VOICE_WHISPER_MODEL: {e}"),
+                    detail: format!("invalid model name: {e}"),
                 };
             }
         },
-        _ => "large-v3".to_string(),
+        None => "large-v3".to_string(),
     };
 
     let path = whisper_infer::default_model_path(&requested);

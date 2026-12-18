@@ -6,7 +6,7 @@ use std::process::Command;
 
 use voice_ambient::{process, text};
 
-use crate::{die, Args};
+use crate::die;
 
 pub(crate) fn push_flag_path(out: &mut Vec<OsString>, flag: &str, value: &Path) {
     if value.as_os_str().as_bytes().starts_with(b"-") {
@@ -20,16 +20,29 @@ pub(crate) fn push_flag_path(out: &mut Vec<OsString>, flag: &str, value: &Path) 
     }
 }
 
-pub(crate) fn build_ambient_args(args: &Args, model_name: &str) -> Vec<OsString> {
-    let mut out: Vec<OsString> = vec!["--model".into(), model_name.into()];
-    if let Some(ref model_path) = args.model_path {
-        push_flag_path(&mut out, "--model-path", model_path);
+pub(crate) fn build_ambient_args(
+    model_name: &str,
+    model_path: Option<&Path>,
+    language: &str,
+    db: Option<&Path>,
+    no_save: bool,
+) -> Vec<OsString> {
+    let mut out: Vec<OsString> = vec![
+        "--model".into(),
+        model_name.into(),
+        "--lang".into(),
+        language.into(),
+    ];
+    if let Some(mp) = model_path {
+        push_flag_path(&mut out, "--model-path", mp);
     }
-    if let Some(ref db) = args.db {
-        push_flag_path(&mut out, "--db", db);
+    if let Some(db_path) = db {
+        push_flag_path(&mut out, "--db", db_path);
     }
-    if args.no_save {
+    if no_save {
         out.push("--no-save".into());
+    } else {
+        out.push("--save".into());
     }
     out
 }
@@ -46,9 +59,15 @@ fn validate_db_arg(db: &Path) -> Result<(), String> {
     text::validate_db_path(s).map(|_| ())
 }
 
-pub(crate) fn run_ambient(args: &Args, model_name: &str) -> ! {
-    if let Some(ref db) = args.db {
-        if let Err(e) = validate_db_arg(db) {
+pub(crate) fn run_ambient(
+    model_name: &str,
+    model_path: Option<&Path>,
+    language: &str,
+    db: Option<&Path>,
+    no_save: bool,
+) -> ! {
+    if let Some(db_path) = db {
+        if let Err(e) = validate_db_arg(db_path) {
             die(&e);
         }
     }
@@ -66,8 +85,11 @@ pub(crate) fn run_ambient(args: &Args, model_name: &str) -> ! {
     });
 
     let mut cmd = Command::new(&ambient_bin);
-    cmd.args(build_ambient_args(args, model_name))
-        .env("VOICE_WHISPER_MODEL", model_name);
+    cmd.args(build_ambient_args(
+        model_name, model_path, language, db, no_save,
+    ))
+    .env("VOICE_WHISPER_MODEL", model_name)
+    .env("VOICE_WHISPER_LANG", language);
 
     let err = cmd.exec();
     die(&format!("exec failed: {err}"));
@@ -76,29 +98,29 @@ pub(crate) fn run_ambient(args: &Args, model_name: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     #[test]
     fn ambient_args_omit_model_path_unless_explicit() {
-        let args = Args::try_parse_from(["voice-input", "--mode", "ambient"]).unwrap();
-        let ambient_args = build_ambient_args(&args, "large-v3");
-        assert_eq!(ambient_args, vec!["--model", "large-v3"]);
+        let ambient_args = build_ambient_args("large-v3", None, "en", None, false);
+        assert_eq!(
+            ambient_args,
+            vec!["--model", "large-v3", "--lang", "en", "--save"]
+        );
 
-        let args_with_path = Args::try_parse_from([
-            "voice-input",
-            "--mode",
-            "ambient",
-            "--model-path",
-            "/opt/models/custom.bin",
-            "--no-save",
-        ])
-        .unwrap();
-        let ambient_args = build_ambient_args(&args_with_path, "large-v3");
+        let ambient_args = build_ambient_args(
+            "large-v3",
+            Some(Path::new("/opt/models/custom.bin")),
+            "auto",
+            None,
+            true,
+        );
         assert_eq!(
             ambient_args,
             vec![
                 "--model",
                 "large-v3",
+                "--lang",
+                "auto",
                 "--model-path",
                 "/opt/models/custom.bin",
                 "--no-save",
@@ -116,22 +138,23 @@ mod tests {
 
     #[test]
     fn ambient_args_guard_hyphen_prefixed_paths() {
-        let args = Args::try_parse_from([
-            "voice-input",
-            "--mode",
-            "ambient",
-            "--model-path=-weird.bin",
-            "--db=-weird.db",
-        ])
-        .unwrap();
-        let ambient_args = build_ambient_args(&args, "large-v3");
+        let ambient_args = build_ambient_args(
+            "large-v3",
+            Some(Path::new("-weird.bin")),
+            "en",
+            Some(Path::new("-weird.db")),
+            false,
+        );
         assert_eq!(
             ambient_args,
             vec![
                 "--model",
                 "large-v3",
+                "--lang",
+                "en",
                 "--model-path=-weird.bin",
                 "--db=-weird.db",
+                "--save",
             ]
         );
     }

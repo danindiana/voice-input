@@ -183,7 +183,7 @@ pub(super) fn draw_system_check(frame: &mut Frame, app: &App, area: Rect, t: &Th
                 Span::styled(format!("{} failed", fail), Style::default().fg(t.err)),
             ]),
             Line::from(Span::styled(
-                "  ← back   → continue (warnings are non-fatal)",
+                "  ← back   r: re-check   → continue (warnings are non-fatal)",
                 Style::default().fg(t.dim),
             )),
         ]),

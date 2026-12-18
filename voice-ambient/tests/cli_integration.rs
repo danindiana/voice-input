@@ -43,6 +43,27 @@ fn voice_input_help_and_validation_reject_hostile_args() {
         .output()
         .expect("run voice-input --mode ambient --db /tmp");
     assert!(!dir_db.status.success());
+
+    // Reject invalid --lang and out-of-range --silence-ms
+    for bad_lang in ["EN", "english", "en;id", "12"] {
+        let out = Command::new(bin("voice-input"))
+            .args(["--lang", bad_lang])
+            .output()
+            .expect("run voice-input bad lang");
+        assert!(!out.status.success(), "must reject --lang {bad_lang}");
+    }
+    for bad_ms in ["50", "99999"] {
+        let out = Command::new(bin("voice-input"))
+            .args(["--silence-ms", bad_ms])
+            .output()
+            .expect("run voice-input bad silence-ms");
+        assert!(!out.status.success(), "must reject --silence-ms {bad_ms}");
+    }
+    let conflict = Command::new(bin("voice-input"))
+        .args(["--auto-stop", "--no-auto-stop"])
+        .output()
+        .expect("run voice-input conflicting flags");
+    assert!(!conflict.status.success());
 }
 
 #[test]
@@ -70,6 +91,18 @@ fn voice_ambient_help_and_validation_reject_hostile_args() {
         .output()
         .expect("run voice-ambient missing model-path");
     assert!(!missing_mp.status.success());
+
+    let bad_lang = Command::new(bin("voice-ambient"))
+        .args(["--lang", "BAD!"])
+        .output()
+        .expect("run voice-ambient bad lang");
+    assert!(!bad_lang.status.success());
+
+    let save_conflict = Command::new(bin("voice-ambient"))
+        .args(["--no-save", "--save"])
+        .output()
+        .expect("run voice-ambient conflicting save flags");
+    assert!(!save_conflict.status.success());
 }
 
 #[test]

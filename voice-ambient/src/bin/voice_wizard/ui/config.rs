@@ -7,9 +7,10 @@ use ratatui::{
 };
 use voice_ambient::text;
 use voice_ambient::theme::Theme;
+use voice_ambient::whisper_infer;
 
 use crate::command::assemble_command;
-use crate::state::{App, LaunchStatus, Mode, MODELS};
+use crate::state::{App, LaunchStatus, Mode};
 
 pub(super) fn draw_mode_select(frame: &mut Frame, app: &App, area: Rect, t: &Theme) {
     let chunks = Layout::default()
@@ -75,12 +76,40 @@ pub(super) fn draw_mode_select(frame: &mut Frame, app: &App, area: Rect, t: &The
 }
 
 fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>> {
+    let auto_stop_row = (
+        "--auto-stop",
+        if app.opt_auto_stop {
+            "[x] stop recording automatically after silence"
+        } else {
+            "[ ] manual stop with Enter"
+        }
+        .to_string(),
+    );
+
+    let lang_row = (
+        "--lang",
+        format!(
+            "[{}]  Space to cycle: {}",
+            app.language(),
+            app.lang_choices.join(" → ")
+        ),
+    );
+
+    let installed_badge = match app.current_model_installed_size() {
+        Some(bytes) => format!("✓ {}", whisper_infer::format_bytes_human(bytes)),
+        None => "✗ not downloaded".to_string(),
+    };
+
     let model_row = (
         "--model",
         if app.custom_model_path().is_some() {
             format!("[{}]  (overridden by --model-path)", app.model())
         } else {
-            format!("[{}]  Space to cycle: {}", app.model(), MODELS.join(" → "))
+            format!(
+                "[{}] ({installed_badge})  Space: {}",
+                app.model(),
+                app.model_choices.join(" → ")
+            )
         },
     );
 
@@ -92,7 +121,7 @@ fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>
                 text::sanitize_single_line(&app.opt_model_path)
             )
         } else if let Some(mp) = app.custom_model_path() {
-            let exists_tag = if std::path::Path::new(mp).is_file() {
+            let exists_tag = if app.model_path_exists {
                 "found"
             } else {
                 "not found"
@@ -117,10 +146,12 @@ fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>
                 }
                 .to_string(),
             ),
+            auto_stop_row,
+            lang_row,
             model_row,
             model_path_row,
         ],
-        Mode::Print | Mode::Clip => vec![model_row, model_path_row],
+        Mode::Print | Mode::Clip => vec![auto_stop_row, lang_row, model_row, model_path_row],
         Mode::Ambient => vec![
             (
                 "--no-save",
@@ -140,6 +171,7 @@ fn build_option_items(app: &App, mode: Mode, t: &Theme) -> Vec<ListItem<'static>
                 }
                 .to_string(),
             ),
+            lang_row,
             model_row,
             model_path_row,
         ],
@@ -281,8 +313,9 @@ pub(super) fn draw_launch(frame: &mut Frame, app: &App, area: Rect, t: &Theme) {
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("[C] Copy to clipboard   ", Style::default().fg(t.primary)),
+            Span::styled("[C] Copy   ", Style::default().fg(t.primary)),
             Span::styled("[L] Launch now   ", Style::default().fg(t.success)),
+            Span::styled("[S] Save defaults   ", Style::default().fg(t.secondary)),
             Span::styled("[←] Back   ", Style::default().fg(t.text)),
             Span::styled("[Q] Quit", Style::default().fg(t.dim)),
         ])),

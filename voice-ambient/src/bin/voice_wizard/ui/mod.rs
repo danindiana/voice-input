@@ -135,7 +135,9 @@ mod tests {
                     let mut app = App::with_theme(checks.clone(), usize::MAX);
                     app.page = page;
                     app.selected_mode = selected_mode;
+                    app.opt_auto_stop = true;
                     app.opt_db_enabled = true;
+                    app.installed_models[0] = Some(3_095_033_483);
                     app.opt_model_path = "\x1b[31m/tmp/bad\r\n🎤.bin\x07\0".to_string();
                     app.editing_model_path = page == Page::Options;
                     app.launch_status = Some(LaunchStatus::Err(

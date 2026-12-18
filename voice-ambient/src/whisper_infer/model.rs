@@ -12,6 +12,47 @@ pub const MIN_VRAM_MB: u64 = 3_800;
 /// try these smaller models in sequence before giving up and using CPU.
 pub const FALLBACK_CHAIN: &[&str] = &["large-v3", "medium", "small", "base", "tiny"];
 
+/// Validates a Whisper language code (`"auto"` or 2–3 lowercase ASCII letters,
+/// e.g. `"en"`, `"es"`, `"fr"`, `"de"`, `"ja"`, `"zh"`).
+pub fn validate_language(lang: &str) -> Result<&str, String> {
+    if lang == "auto" {
+        return Ok(lang);
+    }
+    if (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Ok(lang);
+    }
+    Err(format!(
+        "invalid language '{}': expected 'auto' or a 2–3 letter lowercase code (e.g. en, es, fr, ja)",
+        text::sanitize_single_line(lang)
+    ))
+}
+
+/// Returns the file size in bytes if `model_name` is installed on disk under
+/// `~/.cache/whisper/ggml-<model>.bin` as a regular file.
+pub fn installed_model_size(model_name: &str) -> Option<u64> {
+    let valid = validate_model_name(model_name).ok()?;
+    let path = default_model_path(valid);
+    let meta = std::fs::metadata(&path).ok()?;
+    meta.is_file().then_some(meta.len())
+}
+
+/// Formats a byte count cleanly for UI badges (e.g. `"2.9 GB"`, `"466 MB"`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Validates a Whisper model identifier (e.g. `"large-v3"`, `"medium.en"`).
 /// Uses a strict allowlist: 1..=128 ASCII chars starting with `[A-Za-z0-9]`,
 /// containing only `[A-Za-z0-9._-]`, and never containing `..`.
@@ -229,5 +270,23 @@ mod tests {
             estimate_vram_for_path(Path::new("/nonexistent/model.bin")),
             MIN_VRAM_MB
         );
+    }
+
+    #[test]
+    fn validate_language_and_format_bytes() {
+        assert_eq!(validate_language("en"), Ok("en"));
+        assert_eq!(validate_language("auto"), Ok("auto"));
+        assert_eq!(validate_language("ja"), Ok("ja"));
+        assert_eq!(validate_language("yue"), Ok("yue"));
+
+        assert!(validate_language("").is_err());
+        assert!(validate_language("EN").is_err());
+        assert!(validate_language("english").is_err());
+        assert!(validate_language("en;rm").is_err());
+        assert!(validate_language("../").is_err());
+
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(487_601_967), "465 MB");
+        assert_eq!(format_bytes_human(3_095_033_483), "2.9 GB");
     }
 }

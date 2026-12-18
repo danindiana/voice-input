@@ -1,7 +1,7 @@
 # voice-input STATUS
 
 **Last updated:** 2026-12-17
-**State:** ✅ Stable — modular Rust workspace, adversarial audit hardened, 75 automated tests passing
+**State:** ✅ Stable — modular Rust workspace, TUI/CLI/config enhancements + adversarial audit hardened, 88 automated tests passing
 
 ---
 
@@ -61,6 +61,23 @@ No Python. No subprocesses. One `cargo build --release`.
 ---
 
 ## Session Log
+
+### 2026-12-17 (wave 2) — Feature suite, TUI upgrades, persistent config & independent adversarial audit
+
+- **`voice-ambient` TUI upgrades (`ambient/ui/{mod,live,history,overlays}.rs`):**
+  - Pause/Resume (`Space`/`p`) with `⏸ PAUSED` badge, deterministic buffer drain, and flattened VU.
+  - Scrollable (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`), searchable (`/` filter), and copyable (`y` focused / `Y` full transcript) word-wrapped waterfall with CJK/emoji display-width wrapping and hanging timestamp indent.
+  - Header live telemetry badge (`GPU/CPU · model · kHz · lang`), toast feedback, `?` help overlay, and read-only SQLite `History` tab (`Tab` toggle, `--history` flag, stateful session scrolling, cached line wrapping, `r` refresh, `y` copy).
+- **`voice-input` CLI upgrades:**
+  - Live VU meter & elapsed timer on stderr TTY (auto-sized to terminal columns via `TIOCGWINSZ`, fits 64-col `xterm`).
+  - Hands-free silence auto-stop (`--auto-stop`, `--no-auto-stop`, `--silence-ms`) with startup grace period and sustained-speech arming.
+  - Configurable language (`--lang en|auto|es|…` / `VOICE_WHISPER_LANG`) and negating config overrides (`--no-auto-stop`, `--no-submit`, `--save`).
+- **`voice-wizard` & persistent config (`src/config.rs`):**
+  - Pure-Rust `~/.config/voice-input/config.toml` parser & atomic `0o600` writer loaded by `voice-input`, `voice-ambient`, and `voice-wizard`.
+  - Wizard shows installed model badges/sizes, `r` live re-check on System Check (respecting `config.toml`), `--lang` & `--auto-stop` options, and `[S] Save defaults` (merging into existing config without clobbering unedited fields and validating `--model-path`).
+- **Independent adversarial audit fixes:**
+  - Replaced blocking `BufReader::read_line` in `record.rs` `/dev/tty` thread with non-blocking bounded `libc::read` (eliminated auto-stop/timeout deadlock); added `model_ready` gate and deterministic pause drain in `ambient/worker.rs`; added `open_db_readonly` with bounded SQL `SUBSTR` + wrap cache in `History`; fixed `End`+`PageUp` scroll lock and search-filtered `scroll_offset` drift; fixed config precedence (`CLI --model` / env over `config.toml` `model_path`) and added negating CLI flags.
+- **Verification:** 79 Rust unit & integration tests + 9 Python/shell pytest tests passing (88 total); 0 `clippy`, `ruff`, or `shellcheck` warnings; release binaries rebuilt.
 
 ### 2026-12-17 — Adversarial audit, monolith modularization & hardening
 

@@ -13,7 +13,7 @@ use crossterm::event::{self, Event, KeyEventKind};
 use voice_ambient::terminal::{
     install_shutdown_signal_handler, restore_terminal, shutdown_requested, TerminalGuard,
 };
-use voice_ambient::{text, theme};
+use voice_ambient::{config, text, theme};
 
 use crate::state::{handle_key, App, WizardAction};
 
@@ -27,8 +27,10 @@ fn panic_log_path() -> std::path::PathBuf {
 }
 
 fn main() -> io::Result<()> {
-    // Run checks before raw mode so any cpal/libc stderr goes to the terminal cleanly.
-    let check_results = checks::run_checks();
+    // Load persistent config and run checks before raw mode so any cpal/libc
+    // stderr goes to the terminal cleanly.
+    let cfg = config::load_config();
+    let check_results = checks::run_checks(&cfg);
 
     // Restore terminal on panic and log timestamped details so silent exits are diagnosable.
     let original_hook = std::panic::take_hook();
@@ -60,7 +62,7 @@ fn main() -> io::Result<()> {
         }
     };
 
-    let mut app = App::new(check_results);
+    let mut app = App::from_config(check_results, &cfg);
     // Keep arboard Clipboard alive across events so X11 selection ownership
     // does not vanish when do_copy() returns (if no external helper was used).
     let mut clip_holder: Option<Clipboard> = None;
@@ -81,6 +83,11 @@ fn main() -> io::Result<()> {
                     WizardAction::Copy => actions::do_copy(&mut app, &mut clip_holder),
                     WizardAction::Launch => actions::do_launch(&mut app),
                     WizardAction::SaveTheme(idx) => theme::save_theme_idx(idx),
+                    WizardAction::RefreshChecks => {
+                        app.checks = checks::run_checks(&app.base_config);
+                        app.refresh_installed_models();
+                    }
+                    WizardAction::SaveConfig => actions::do_save_config(&mut app),
                 }
             }
         }
